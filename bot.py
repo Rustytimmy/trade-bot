@@ -164,7 +164,7 @@ state = {
 
 def load_ccxt_data(exchange_id, symbol, timeframe, limit=300):
     import ccxt
-    exchange = getattr(ccxt, exchange_id)()
+    exchange = getattr(ccxt, exchange_id)({"enableRateLimit": True})
     raw = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
     df = pd.DataFrame(raw, columns=["timestamp", "open", "high", "low", "close", "volume"])
     df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
@@ -519,6 +519,7 @@ async def watching_cmd(interaction: discord.Interaction):
             lines.append(f"**{symbol}**\n{stage}")
         except Exception as e:
             lines.append(f"**{symbol}**\n⚠️ Couldn't check: {type(e).__name__}")
+        await asyncio.sleep(0.5)
     await interaction.followup.send(
         f"**Signal proximity — {state['timeframe']} ({state['exchange']})**\n\n" + "\n\n".join(lines)
     )
