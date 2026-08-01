@@ -1,0 +1,6 @@
+discord.py>=2.7.0
+pandas
+numpy
+pandas_ta
+ccxt
+python-dotenv
