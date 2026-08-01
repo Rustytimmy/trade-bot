@@ -85,7 +85,10 @@ def init_db():
             tp2 REAL,
             confidence_score INTEGER,
             confidence_label TEXT,
-            status TEXT DEFAULT 'open',   -- open, tp1_hit, closed_tp2, closed_be, closed_sl
+            leverage INTEGER DEFAULT 1,
+            timeout_minutes REAL,
+            status TEXT DEFAULT 'open',   -- open, tp1_hit, runner, closed_tp2, closed_be, closed_sl, closed_runner, closed_timeout
+            runner_high REAL,             -- highest close seen since runner mode started (for trailing stop)
             outcome_r REAL,
             closed_time TEXT
         )
@@ -127,18 +130,27 @@ def load_persisted_state():
     timeframe = load_setting("timeframe")
     if timeframe:
         state["timeframe"] = timeframe
+    market_type = load_setting("market_type")
+    if market_type:
+        state["market_type"] = market_type
+    leverage = load_setting("leverage")
+    if leverage:
+        state["leverage"] = int(leverage)
+    timeout_multiplier = load_setting("timeout_multiplier")
+    if timeout_multiplier:
+        state["timeout_multiplier"] = float(timeout_multiplier)
 
 
 def persist_watchlist():
     save_setting("watchlist", ",".join(sorted(state["watchlist"])))
 
 
-def log_new_trade(symbol, timeframe, entry_time, entry, sl, tp1, tp2, score, label):
+def log_new_trade(symbol, timeframe, entry_time, entry, sl, tp1, tp2, score, label, leverage=1, timeout_minutes=None):
     conn = sqlite3.connect(DB_PATH)
     conn.execute(
-        "INSERT INTO trades (symbol, timeframe, entry_time, entry, sl, tp1, tp2, confidence_score, confidence_label) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (symbol, timeframe, str(entry_time), entry, sl, tp1, tp2, score, label)
+        "INSERT INTO trades (symbol, timeframe, entry_time, entry, sl, tp1, tp2, confidence_score, confidence_label, leverage, timeout_minutes) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (symbol, timeframe, str(entry_time), entry, sl, tp1, tp2, score, label, leverage, timeout_minutes)
     )
     conn.commit()
     conn.close()
@@ -147,18 +159,20 @@ def log_new_trade(symbol, timeframe, entry_time, entry, sl, tp1, tp2, score, lab
 def get_open_trades():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT * FROM trades WHERE status IN ('open', 'tp1_hit')").fetchall()
+    rows = conn.execute("SELECT * FROM trades WHERE status IN ('open', 'tp1_hit', 'runner')").fetchall()
     conn.close()
     return rows
 
 
-def update_trade_status(trade_id, status, outcome_r=None, closed=False):
+def update_trade_status(trade_id, status, outcome_r=None, closed=False, runner_high=None):
     conn = sqlite3.connect(DB_PATH)
     if closed:
         conn.execute(
             "UPDATE trades SET status=?, outcome_r=?, closed_time=? WHERE id=?",
             (status, outcome_r, str(pd.Timestamp.now()), trade_id)
         )
+    elif runner_high is not None:
+        conn.execute("UPDATE trades SET status=?, runner_high=? WHERE id=?", (status, runner_high, trade_id))
     else:
         conn.execute("UPDATE trades SET status=? WHERE id=?", (status, trade_id))
     conn.commit()
@@ -192,6 +206,9 @@ state = {
     "watchlist": {"BTC/USDT", "ETH/USDT"},
     "exchange": "bybit",
     "timeframe": "15m",
+    "market_type": "spot",   # "spot" or "futures"
+    "leverage": 10,          # only meaningful when market_type == "futures"
+    "timeout_multiplier": 2.0,  # time-stop deadline = avg historical duration * this multiplier
     "last_checked": None,
     "last_alerted": {},  # symbol -> last alerted candle timestamp
 }
@@ -201,10 +218,21 @@ state = {
 # STRATEGY ENGINE (same core logic as before)
 # ----------------------------
 
-def load_ccxt_data(exchange_id, symbol, timeframe, limit=300):
+def to_market_symbol(symbol, market_type):
+    """Converts a plain 'BTC/USDT' into ccxt's unified perpetual futures notation
+    'BTC/USDT:USDT' when trading futures. Leaves spot symbols untouched."""
+    symbol = symbol.upper()
+    if market_type == "futures" and ":" not in symbol:
+        quote = symbol.split("/")[-1]
+        return f"{symbol}:{quote}"
+    return symbol
+
+
+def load_ccxt_data(exchange_id, symbol, timeframe, limit=300, market_type="spot"):
     import ccxt
     exchange = getattr(ccxt, exchange_id)({"enableRateLimit": True})
-    raw = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    market_symbol = to_market_symbol(symbol, market_type)
+    raw = exchange.fetch_ohlcv(market_symbol, timeframe=timeframe, limit=limit)
     df = pd.DataFrame(raw, columns=["timestamp", "open", "high", "low", "close", "volume"])
     df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
     df.set_index("timestamp", inplace=True)
@@ -396,7 +424,7 @@ class AlertView(discord.ui.View):
         )
 
 
-def build_alert_embed(symbol, timeframe, row, score, label, reasons, avg_duration_minutes=None):
+def build_alert_embed(symbol, timeframe, row, score, label, reasons, avg_duration_minutes=None, timeout_minutes=None):
     risk = row["entry"] - row["sl"]
     rr1 = (row["tp1"] - row["entry"]) / risk
     rr2 = (row["tp2"] - row["entry"]) / risk
@@ -404,22 +432,25 @@ def build_alert_embed(symbol, timeframe, row, score, label, reasons, avg_duratio
     color_map = {"High": 0x2ECC71, "Medium": 0xF1C40F, "Low": 0xE67E22}
 
     embed = discord.Embed(
-        title=f"📈 LONG Signal — {symbol} ({timeframe})",
+        title=f"📈 LONG — {symbol} ({timeframe})",
         color=color_map[label],
     )
     embed.add_field(name="Entry", value=f"{row['entry']:.4f}", inline=True)
-    embed.add_field(name="Stop Loss", value=f"{row['sl']:.4f}", inline=True)
+    embed.add_field(name="SL", value=f"{row['sl']:.4f}", inline=True)
     embed.add_field(name="Confidence", value=f"{label} ({score}/100)", inline=True)
     embed.add_field(name="TP1", value=f"{row['tp1']:.4f} ({rr1:.1f}R)", inline=True)
     embed.add_field(name="TP2", value=f"{row['tp2']:.4f} ({rr2:.1f}R)", inline=True)
-    if avg_duration_minutes:
-        embed.add_field(name="Est. time to resolve", value=format_duration(avg_duration_minutes), inline=True)
+    if timeout_minutes:
+        embed.add_field(name="Expected time", value=f"{format_duration(timeout_minutes)} (cut loss if TP not hit by then)", inline=True)
+    if state["market_type"] == "futures":
+        margin_risk_pct = (risk / row["entry"]) * 100 * state["leverage"]
+        embed.add_field(name=f"Margin risk @ {state['leverage']}x", value=f"~{margin_risk_pct:.1f}% of margin per trade", inline=True)
     embed.add_field(name="Rule", value="Close 50% at TP1, SL to breakeven, ride to TP2", inline=False)
     if reasons:
         embed.add_field(name="Confluence", value=", ".join(reasons), inline=False)
     footer = "Heuristic confidence score, not a guaranteed outcome. Not financial advice."
     if avg_duration_minutes:
-        footer = "Time estimate = historical average for this pair, not a promise. " + footer
+        footer = f"Expected time = {state['timeout_multiplier']}x historical avg ({format_duration(avg_duration_minutes)}), not a promise. " + footer
     embed.set_footer(text=footer)
     return embed
 
@@ -433,23 +464,35 @@ def build_outcome_embed(trade, outcome, r_multiple):
         "closed_tp2": ("🎯 TP2 hit", 0x2ECC71),
         "closed_be": ("⚪ Stopped at breakeven (after TP1)", 0xF1C40F),
         "closed_sl": ("🛑 Stop loss hit", 0xE74C3C),
+        "closed_timeout": ("⏰ TIME STOP — close this manually now", 0xE67E22),
     }
     title, color = labels.get(outcome, ("Trade closed", 0x95A5A6))
     embed = discord.Embed(title=f"{title} — {trade['symbol']}", color=color)
     embed.add_field(name="Entry", value=f"{trade['entry']:.4f}", inline=True)
     embed.add_field(name="Result", value=f"{r_multiple:+.2f}R", inline=True)
     embed.add_field(name="Was flagged", value=f"{trade['confidence_label']} ({trade['confidence_score']}/100)", inline=True)
+    if outcome == "closed_timeout":
+        embed.add_field(
+            name="Action needed",
+            value="Expected time window passed without hitting TP — close the position manually on your exchange. "
+                  "This R value is unrealized/estimated from current price, not a confirmed exit.",
+            inline=False,
+        )
     return embed
 
 
 async def check_open_trades(channel, symbol, df):
     """Checks any open trades for this symbol against the latest 3 candles and
-    updates/closes them if SL, TP1, or TP2 was hit. Posts a follow-up when a trade closes."""
+    updates/closes them if SL, TP1, TP2, or the time-stop deadline was hit."""
     recent = df.iloc[-4:-1]  # last few closed candles since we last checked
+    current_price = df.iloc[-2]["close"]
+    now = pd.Timestamp.now()
     open_trades = [t for t in get_open_trades() if t["symbol"] == symbol]
 
     for trade in open_trades:
         moved_be = trade["status"] == "tp1_hit"
+        closed_this_trade = False
+
         for _, bar in recent.iterrows():
             cur_sl = trade["entry"] if moved_be else trade["sl"]
             if bar["low"] <= cur_sl:
@@ -457,6 +500,7 @@ async def check_open_trades(channel, symbol, df):
                 r_multiple = (0.5 * 1.5) if moved_be else -1.0
                 update_trade_status(trade["id"], outcome, r_multiple, closed=True)
                 await channel.send(embed=build_outcome_embed(trade, outcome, r_multiple))
+                closed_this_trade = True
                 break
             if not moved_be and bar["high"] >= trade["tp1"]:
                 moved_be = True
@@ -465,7 +509,18 @@ async def check_open_trades(channel, symbol, df):
                 r_multiple = 0.5 * 1.5 + 0.5 * 3.0
                 update_trade_status(trade["id"], "closed_tp2", r_multiple, closed=True)
                 await channel.send(embed=build_outcome_embed(trade, "closed_tp2", r_multiple))
+                closed_this_trade = True
                 break
+
+        # time-stop check — only if the trade wasn't just closed above and has a deadline set
+        if not closed_this_trade and trade["timeout_minutes"]:
+            entry_time = pd.Timestamp(trade["entry_time"])
+            elapsed_minutes = (now - entry_time).total_seconds() / 60
+            if elapsed_minutes >= trade["timeout_minutes"]:
+                risk = trade["entry"] - trade["sl"]
+                r_multiple = (current_price - trade["entry"]) / risk if risk else 0
+                update_trade_status(trade["id"], "closed_timeout", r_multiple, closed=True)
+                await channel.send(embed=build_outcome_embed(trade, "closed_timeout", r_multiple))
 
 
 @tasks.loop(seconds=60)
@@ -479,7 +534,7 @@ async def scan_loop():
 
     for symbol in list(state["watchlist"]):
         try:
-            df = await asyncio.to_thread(load_ccxt_data, state["exchange"], symbol, state["timeframe"])
+            df = await asyncio.to_thread(load_ccxt_data, state["exchange"], symbol, state["timeframe"], market_type=state["market_type"])
             df = add_indicators(df)
             df = generate_signals(df)
             last_closed = df.iloc[-2]
@@ -491,13 +546,14 @@ async def scan_loop():
                 score, label, reasons = confidence_score(last_closed)
                 bt = quick_backtest(df, state["timeframe"])
                 avg_duration = bt["avg_duration_minutes"] if bt else None
-                embed = build_alert_embed(symbol, state["timeframe"], last_closed, score, label, reasons, avg_duration)
+                timeout_minutes = (avg_duration * state["timeout_multiplier"]) if avg_duration else 720  # fallback: 12h
+                embed = build_alert_embed(symbol, state["timeframe"], last_closed, score, label, reasons, avg_duration, timeout_minutes)
                 view = AlertView(symbol)
                 await channel.send(embed=embed, view=view)
                 state["last_alerted"][symbol] = last_closed.name
                 log_new_trade(symbol, state["timeframe"], last_closed.name,
                                last_closed["entry"], last_closed["sl"], last_closed["tp1"], last_closed["tp2"],
-                               score, label)
+                               score, label, leverage=state["leverage"], timeout_minutes=timeout_minutes)
         except Exception as e:
             print(f"[Error scanning {symbol}] {type(e).__name__}: {e}")
 
@@ -550,13 +606,43 @@ async def settimeframe_cmd(interaction: discord.Interaction, timeframe: str):
     await interaction.response.send_message(f"Timeframe set to {timeframe}.")
 
 
+@tree.command(name="settimeout", description="Set how many multiples of the avg historical duration before a time-stop fires")
+async def settimeout_cmd(interaction: discord.Interaction, multiplier: float):
+    state["timeout_multiplier"] = multiplier
+    save_setting("timeout_multiplier", str(multiplier))
+    await interaction.response.send_message(
+        f"Time-stop set to {multiplier}x the historical average duration. "
+        f"E.g. if a pair usually resolves in 2h, the deadline will be {multiplier * 2:.1f}h."
+    )
+
+
+@tree.command(name="setmarket", description="Switch between spot and futures")
+async def setmarket_cmd(interaction: discord.Interaction, market_type: str):
+    market_type = market_type.lower()
+    if market_type not in ("spot", "futures"):
+        await interaction.response.send_message("Must be 'spot' or 'futures'.")
+        return
+    state["market_type"] = market_type
+    save_setting("market_type", market_type)
+    await interaction.response.send_message(
+        f"Market set to {market_type}." + (f" Leverage: {state['leverage']}x" if market_type == "futures" else "")
+    )
+
+
+@tree.command(name="setleverage", description="Set leverage used for margin-risk display (futures only)")
+async def setleverage_cmd(interaction: discord.Interaction, leverage: int):
+    state["leverage"] = leverage
+    save_setting("leverage", str(leverage))
+    await interaction.response.send_message(f"Leverage set to {leverage}x. This only affects the displayed margin-risk estimate — it doesn't place any real orders.")
+
+
 @tree.command(name="watching", description="Show how close each watched symbol is to firing a signal right now")
 async def watching_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
     lines = []
     for symbol in sorted(state["watchlist"]):
         try:
-            df = await asyncio.to_thread(load_ccxt_data, state["exchange"], symbol, state["timeframe"])
+            df = await asyncio.to_thread(load_ccxt_data, state["exchange"], symbol, state["timeframe"], market_type=state["market_type"])
             df = add_indicators(df)
             stage = signal_proximity(df)
             lines.append(f"**{symbol}**\n{stage}")
@@ -581,7 +667,7 @@ async def status_cmd(interaction: discord.Interaction):
 async def backtest_cmd(interaction: discord.Interaction, symbol: str, timeframe: str = "15m"):
     await interaction.response.defer()  # backtest may take a few seconds
     try:
-        df = await asyncio.to_thread(load_ccxt_data, state["exchange"], symbol.upper(), timeframe, limit=1000)
+        df = await asyncio.to_thread(load_ccxt_data, state["exchange"], symbol.upper(), timeframe, limit=1000, market_type=state["market_type"])
         df = add_indicators(df)
         df = generate_signals(df)
         result = quick_backtest(df, timeframe)
