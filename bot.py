@@ -656,10 +656,15 @@ async def watching_cmd(interaction: discord.Interaction):
 
 @tree.command(name="status", description="Show bot status")
 async def status_cmd(interaction: discord.Interaction):
-    last_check = state["last_checked"].strftime("%H:%M:%S") if state["last_checked"] else "not yet"
+    last_check = state["last_checked"].strftime("%H:%M:%S UTC") if state["last_checked"] else "not yet"
+    market_line = f"Market: {state['market_type']}"
+    if state["market_type"] == "futures":
+        market_line += f" ({state['leverage']}x leverage)"
     await interaction.response.send_message(
         f"🟢 Bot running\nExchange: {state['exchange']} | Timeframe: {state['timeframe']}\n"
-        f"Watchlist: {', '.join(sorted(state['watchlist']))}\nLast check: {last_check}"
+        f"{market_line} | Time-stop: {state['timeout_multiplier']}x avg duration\n"
+        f"Watchlist: {', '.join(sorted(state['watchlist']))}\n"
+        f"Last check: {last_check} (server runs UTC — Nigeria/WAT is UTC+1, so this will read ~1h behind your local clock)"
     )
 
 
