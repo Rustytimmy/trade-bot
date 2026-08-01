@@ -90,8 +90,47 @@ def init_db():
             closed_time TEXT
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
     conn.commit()
     conn.close()
+
+
+def save_setting(key, value):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    conn.commit()
+    conn.close()
+
+
+def load_setting(key, default=None):
+    conn = sqlite3.connect(DB_PATH)
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    conn.close()
+    return row[0] if row else default
+
+
+def load_persisted_state():
+    """Called once at startup — restores watchlist/exchange/timeframe from the DB
+    if they were saved on a previous run, so a redeploy doesn't reset them."""
+    watchlist_str = load_setting("watchlist")
+    if watchlist_str:
+        state["watchlist"] = set(watchlist_str.split(","))
+    exchange = load_setting("exchange")
+    if exchange:
+        state["exchange"] = exchange
+    timeframe = load_setting("timeframe")
+    if timeframe:
+        state["timeframe"] = timeframe
+
+
+def persist_watchlist():
+    save_setting("watchlist", ",".join(sorted(state["watchlist"])))
 
 
 def log_new_trade(symbol, timeframe, entry_time, entry, sl, tp1, tp2, score, label):
@@ -486,24 +525,28 @@ async def watchlist_cmd(interaction: discord.Interaction):
 @app_commands.describe(symbol="Symbol in EXCHANGE format, e.g. ETH/USDT")
 async def addsymbol_cmd(interaction: discord.Interaction, symbol: str):
     state["watchlist"].add(symbol.upper())
+    persist_watchlist()
     await interaction.response.send_message(f"Added {symbol.upper()} to the watchlist.")
 
 
 @tree.command(name="removesymbol", description="Remove a symbol from the watchlist")
 async def removesymbol_cmd(interaction: discord.Interaction, symbol: str):
     state["watchlist"].discard(symbol.upper())
+    persist_watchlist()
     await interaction.response.send_message(f"Removed {symbol.upper()} from the watchlist.")
 
 
 @tree.command(name="setexchange", description="Switch exchange (bybit, kucoin, okx, binance...)")
 async def setexchange_cmd(interaction: discord.Interaction, exchange: str):
     state["exchange"] = exchange.lower()
+    save_setting("exchange", exchange.lower())
     await interaction.response.send_message(f"Exchange set to {exchange.lower()}.")
 
 
 @tree.command(name="settimeframe", description="Change timeframe (5m, 15m, 1h, 4h)")
 async def settimeframe_cmd(interaction: discord.Interaction, timeframe: str):
     state["timeframe"] = timeframe
+    save_setting("timeframe", timeframe)
     await interaction.response.send_message(f"Timeframe set to {timeframe}.")
 
 
@@ -602,6 +645,7 @@ def main():
     if not CHANNEL_ID:
         raise SystemExit("DISCORD_CHANNEL_ID is not set. See the setup instructions at the top of this file.")
     init_db()
+    load_persisted_state()
     client.run(BOT_TOKEN)
 
 
