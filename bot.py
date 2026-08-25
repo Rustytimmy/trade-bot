@@ -274,6 +274,10 @@ def signal_proximity(df, rsi_dip=40, rsi_reclaim=42):
 def generate_signals(df, rsi_dip=40, rsi_reclaim=42, atr_mult_sl=1.8, tp1_r=1.5, tp2_r=3.0):
     df = df.copy()
     df["uptrend"] = df["close"] > df["ema200"]
+    # Lowest RSI in the 5 bars strictly before this one — how oversold the dip
+    # was that this candle is reclaiming from. Excludes the current bar itself
+    # (shift(1) first) so it isn't diluted by the reclaim value on signal bars.
+    df["rsi_recent_low"] = df["rsi"].shift(1).rolling(5).min()
     df["rsi_was_low"] = df["rsi"].rolling(5).min() < rsi_dip
     df["rsi_cross_up"] = (df["rsi"] > rsi_reclaim) & (df["rsi"].shift(1) <= rsi_reclaim)
     df["signal"] = df["uptrend"] & df["rsi_was_low"] & df["rsi_cross_up"]
@@ -303,8 +307,14 @@ def confidence_score(row):
     if trend_pts > 15:
         reasons.append("Strong trend")
 
-    # 2. RSI reclaim strength: how far above the reclaim line right now
-    rsi_pts = min(max((row["rsi"] - 42) * 2, 0), 25)
+    # 2. RSI reclaim strength: how sharp the bounce off the recent oversold dip
+    # was. NOT distance above the 42 line — on the exact bar a cross-up fires,
+    # RSI is only ever a couple points above 42 by definition (that's what
+    # "just crossed" means), so scoring off the line itself was structurally
+    # near-zero on every single signal. Scoring off the recovery from the dip
+    # actually reflects how clean the bounce was.
+    recovery = row["rsi"] - row["rsi_recent_low"] if pd.notna(row.get("rsi_recent_low")) else 0
+    rsi_pts = min(max((recovery - 3) * 2.5, 0), 25)
     score += rsi_pts
     if rsi_pts > 12:
         reasons.append("Clean RSI reclaim")
